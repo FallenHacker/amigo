@@ -6,6 +6,7 @@ Tracks are stored as CSV files (TUMFTM format) in the tracks/ directory.
 import numpy as np
 from pathlib import Path
 from dataclasses import dataclass
+from scipy.interpolate import splprep, splev
 
 TRACKS_DIR = Path(__file__).resolve().parent / "tracks"
 
@@ -28,61 +29,81 @@ class Track:
     raw_w_left: np.ndarray
 
 
-def _load_csv(csv_path, num_nodes, smooth_sigma=3.0):
+def _load_csv(csv_path, num_nodes, s_smooth=0.1):
     data = np.loadtxt(csv_path, delimiter=",", skiprows=1)
     x_raw = data[:, 0]
     y_raw = data[:, 1]
     w_right_raw = data[:, 2]
     w_left_raw = data[:, 3]
 
-    # Close the loop
+    # --- Step 1: compute raw arc length for the open centerline ---
+    dx_raw = np.diff(x_raw)
+    dy_raw = np.diff(y_raw)
+    s_raw = np.concatenate([[0.0], np.cumsum(np.sqrt(dx_raw**2 + dy_raw**2))])
+
+    # --- Step 2: close the loop for spline fitting ---
+    # Append a few wrap-around points so the spline is periodic at s_total
     n_wrap = min(5, len(x_raw))
     x_closed = np.concatenate([x_raw, x_raw[:n_wrap]])
     y_closed = np.concatenate([y_raw, y_raw[:n_wrap]])
+    dx_c = np.diff(x_closed)
+    dy_c = np.diff(y_closed)
+    s_closed = np.concatenate([[0.0], np.cumsum(np.sqrt(dx_c**2 + dy_c**2))])
+    s_total = s_closed[len(x_raw)]  # arc length of one full lap
 
-    dx = np.diff(x_closed)
-    dy = np.diff(y_closed)
-    ds_raw = np.sqrt(dx**2 + dy**2)
-    s_closed = np.concatenate([[0], np.cumsum(ds_raw)])
+    # --- Step 3: fit a smoothing spline to (x, y) vs arc length ---
+    # s_smooth controls the trade-off: 0 = interpolating, larger = smoother.
+    # splprep fits a parametric spline; we use arc length as the parameter.
+    u_param = s_closed / s_closed[-1]  # normalise to [0, 1]
+    tck, _ = splprep(
+        [x_closed, y_closed],
+        u=u_param,
+        s=s_smooth,
+        k=5,          # quintic spline for smooth second derivatives
+        per=True,     # enforce periodic boundary conditions
+    )
 
-    s_total = s_closed[len(x_raw)]
-    s_raw = s_closed[: len(x_raw)]
+    # --- Step 4: evaluate spline and its derivatives on a fine grid ---
+    n_fine = max(10 * len(x_raw), 5000)
+    u_fine = np.linspace(0.0, 1.0, n_fine, endpoint=False)
 
-    # kappa = (x'*y'' - y'*x'') / (x'^2 + y'^2)^(3/2)
-    dxds = np.gradient(x_closed, s_closed)
-    dyds = np.gradient(y_closed, s_closed)
-    d2xds2 = np.gradient(dxds, s_closed)
-    d2yds2 = np.gradient(dyds, s_closed)
-    denom = (dxds**2 + dyds**2) ** 1.5
-    kappa_closed = (dxds * d2yds2 - dyds * d2xds2) / denom
-    kappa_raw = kappa_closed[: len(x_raw)]
+    xy   = splev(u_fine, tck, der=0)
+    dxy  = splev(u_fine, tck, der=1)
+    ddxy = splev(u_fine, tck, der=2)
 
-    # Gaussian smoothing (periodic wrap)
-    if smooth_sigma > 0:
-        ds_avg = s_total / len(s_raw)
-        sigma_pts = max(1, int(smooth_sigma / ds_avg))
-        kernel_size = 6 * sigma_pts + 1
-        kernel_x = np.arange(kernel_size) - kernel_size // 2
-        kernel = np.exp(-0.5 * (kernel_x / sigma_pts) ** 2)
-        kernel /= kernel.sum()
-        pad = kernel_size
-        kappa_padded = np.concatenate([kappa_raw[-pad:], kappa_raw, kappa_raw[:pad]])
-        kappa_smooth = np.convolve(kappa_padded, kernel, mode="same")[pad:-pad]
-    else:
-        kappa_smooth = kappa_raw
+    x_fine  = np.asarray(xy[0])
+    y_fine  = np.asarray(xy[1])
+    dx_f    = np.asarray(dxy[0])
+    dy_f    = np.asarray(dxy[1])
+    ddx_f   = np.asarray(ddxy[0])
+    ddy_f   = np.asarray(ddxy[1])
 
-    # Resample to evenly-spaced nodes
-    s_nodes = np.linspace(0, s_total, num_nodes)
-    kappa_nodes = np.interp(s_nodes, s_raw, kappa_smooth)
-    x_nodes = np.interp(s_nodes, s_raw, x_raw)
-    y_nodes = np.interp(s_nodes, s_raw, y_raw)
-    w_right_nodes = np.interp(s_nodes, s_raw, w_right_raw)
-    w_left_nodes = np.interp(s_nodes, s_raw, w_left_raw)
+    # Arc length along the fine grid (integrate |dr/du| du)
+    speed_f = np.sqrt(dx_f**2 + dy_f**2)
+    du = u_fine[1] - u_fine[0]
+    s_fine = np.concatenate([[0.0], np.cumsum(0.5 * (speed_f[:-1] + speed_f[1:]) * du)])
+    s_total_fine = s_fine[-1]
+
+    # Analytic curvature: κ = (x'·y'' - y'·x'') / (x'^2 + y'^2)^(3/2)
+    denom = speed_f**3
+    kappa_fine = (dx_f * ddy_f - dy_f * ddx_f) / denom
+
+    # --- Step 5: resample to evenly-spaced arc-length nodes ---
+    s_nodes = np.linspace(0.0, s_total_fine, num_nodes)
+    kappa_nodes   = np.interp(s_nodes, s_fine, kappa_fine)
+    x_nodes       = np.interp(s_nodes, s_fine, x_fine)
+    y_nodes       = np.interp(s_nodes, s_fine, y_fine)
+    w_right_nodes = np.interp(s_nodes, np.linspace(0.0, s_total_fine, num_nodes),
+                              np.interp(np.linspace(0.0, s_total_fine, num_nodes),
+                                        s_raw * (s_total_fine / s_total), w_right_raw))
+    w_left_nodes  = np.interp(s_nodes, np.linspace(0.0, s_total_fine, num_nodes),
+                              np.interp(np.linspace(0.0, s_total_fine, num_nodes),
+                                        s_raw * (s_total_fine / s_total), w_left_raw))
 
     name = csv_path.stem
     return Track(
         name=name,
-        s_total=s_total,
+        s_total=s_total_fine,
         s=s_nodes,
         kappa=kappa_nodes,
         x=x_nodes,
@@ -97,34 +118,34 @@ def _load_csv(csv_path, num_nodes, smooth_sigma=3.0):
     )
 
 
-def load_track(name, num_nodes=301, smooth_sigma=3.0):
+def load_track(name, num_nodes=301, s_smooth=0.1):
     csv_path = TRACKS_DIR / f"{name}.csv"
     if not csv_path.exists():
         available = list_tracks()
         raise FileNotFoundError(
             f"Track '{name}' not found. Available tracks: {available}"
         )
-    return _load_csv(csv_path, num_nodes, smooth_sigma)
+    return _load_csv(csv_path, num_nodes, s_smooth)
 
 
 def list_tracks():
     return sorted(p.stem for p in TRACKS_DIR.glob("*.csv"))
 
 
-def berlin_2018(num_nodes=301, smooth_sigma=3.0):
-    return load_track("berlin_2018", num_nodes, smooth_sigma)
+def berlin_2018(num_nodes=301, s_smooth=0.1):
+    return load_track("berlin_2018", num_nodes, s_smooth)
 
 
-def modena_2019(num_nodes=301, smooth_sigma=3.0):
-    return load_track("modena_2019", num_nodes, smooth_sigma)
+def modena_2019(num_nodes=301, s_smooth=0.1):
+    return load_track("modena_2019", num_nodes, s_smooth)
 
 
-def handling_track(num_nodes=301, smooth_sigma=3.0):
-    return load_track("handling_track", num_nodes, smooth_sigma)
+def handling_track(num_nodes=301, s_smooth=0.1):
+    return load_track("handling_track", num_nodes, s_smooth)
 
 
-def rounded_rectangle(num_nodes=301, smooth_sigma=3.0):
-    return load_track("rounded_rectangle", num_nodes, smooth_sigma)
+def rounded_rectangle(num_nodes=301, s_smooth=0.1):
+    return load_track("rounded_rectangle", num_nodes, s_smooth)
 
 
 def oval_dymos(num_nodes=301):

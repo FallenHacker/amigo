@@ -22,7 +22,7 @@ import json
 import matplotlib.pyplot as plt
 from pathlib import Path
 
-from tracks import oval_dymos
+from tracks import oval_dymos, berlin_2018, modena_2019
 
 # Vehicle parameters
 M = 800.0
@@ -57,20 +57,6 @@ scaling = {
     "ay": 8.0,
     "delta": 0.1,
 }
-
-num_intervals = 300
-num_nodes = num_intervals + 1
-EPS_DELTA = 1e-3
-
-track = oval_dymos(num_nodes)
-s_final = track.s_total
-s_nodes = track.s
-kappa_nodes = track.kappa
-ds = s_final / num_intervals
-
-print(f"Track: {track.name}")
-print(f"Track length: {s_final:.2f} m, intervals: {num_intervals}, ds: {ds:.2f} m")
-print(f"Curvature: [{kappa_nodes.min():.4f}, {kappa_nodes.max():.4f}] 1/m")
 
 
 class RacecarCollocation(am.Component):
@@ -342,7 +328,29 @@ def create_racecar_model(module_name="racecar_mod", num_intervals=300, ds=1.0):
 # --- Main ---
 parser = argparse.ArgumentParser()
 parser.add_argument("--build", action="store_true")
+parser.add_argument("--track", choices=["oval", "berlin", "monza"], default="oval",
+                    help="Track to optimize on (default: oval)")
 args = parser.parse_args()
+
+num_intervals = 300
+num_nodes = num_intervals + 1
+EPS_DELTA = 1e-3
+
+if args.track == "berlin":
+    track = berlin_2018(num_nodes, s_smooth=0.1)
+elif args.track == "monza":
+    track = modena_2019(num_nodes, s_smooth=0.1)
+else:
+    track = oval_dymos(num_nodes)
+
+s_final = track.s_total
+s_nodes = track.s
+kappa_nodes = track.kappa
+ds = s_final / num_intervals
+
+print(f"Track: {track.name}")
+print(f"Track length: {s_final:.2f} m, intervals: {num_intervals}, ds: {ds:.2f} m")
+print(f"Curvature: [{kappa_nodes.min():.4f}, {kappa_nodes.max():.4f}] 1/m")
 
 model = create_racecar_model(num_intervals=num_intervals, ds=ds)
 if args.build:
@@ -465,21 +473,19 @@ lower["nc.u[:, 0]"] = -delta_max
 upper["nc.u[:, 0]"] = delta_max
 
 # Optimize
-opt = am.Optimizer(model, x, lower=lower, upper=upper, solver="amigo")
+opt = am.Optimizer(model, x, lower=lower, upper=upper, solver="mumps")
 print(f"\nOptimizing (V_init={V_init:.0f} m/s, t_est={t_est:.1f} s)...")
 opt_data = opt.optimize(
     {
-        "initial_barrier_param": 1.0,
-        "max_iterations": 100,
-        "max_line_search_iterations": 30,
-        "convergence_tolerance": 1e-8,
-        "init_least_squares_multipliers": True,
-        "barrier_strategy": "quality_function",
-        "quality_function_predictor_corrector": False,
-        "quality_function_balancing_term": "cubic",
-        "adaptive_mu_safeguard_factor": 1e-1,
+        "initial_barrier_param": 0.1,
+        "max_iterations": 500,
+        "max_line_search_iterations": 40,
+        "convergence_tolerance": 1e-3,
+        "init_least_squares_multipliers": False,
+        "barrier_strategy": "monotone",
         "filter_line_search": True,
-        "verbose_barrier": True,
+        "second_order_correction": True,
+        "verbose_barrier": False,
     }
 )
 
@@ -536,7 +542,7 @@ for name, vals in [
 ]:
     print(f"  {name}: {vals.max():.4f}")
 
-with open("racecar_opt_data.json", "w") as fp:
+with open(f"racecar_opt_data_{args.track}.json", "w") as fp:
     json.dump(opt_data, fp, indent=2)
 
 
@@ -544,6 +550,7 @@ with open("racecar_opt_data.json", "w") as fp:
 def build_track_edges(x_c, y_c, s_c, w_right, w_left):
     dx, dy = np.gradient(x_c, s_c), np.gradient(y_c, s_c)
     mag = np.sqrt(dx**2 + dy**2)
+    mag = np.where(mag < 1e-12, 1e-12, mag)  # guard against zero-length segments
     nx, ny = -dy / mag, dx / mag
     return x_c + w_left * nx, y_c + w_left * ny, x_c - w_right * nx, y_c - w_right * ny
 
@@ -553,6 +560,7 @@ def racing_line_xy(s_sol, n_sol, s_c, x_c, y_c):
     yc = np.interp(s_sol, s_c, y_c)
     dx, dy = np.gradient(xc, s_sol), np.gradient(yc, s_sol)
     mag = np.sqrt(dx**2 + dy**2)
+    mag = np.where(mag < 1e-12, 1e-12, mag)  # guard against zero-length segments
     return xc + n_sol * (-dy / mag), yc + n_sol * (dx / mag)
 
 
