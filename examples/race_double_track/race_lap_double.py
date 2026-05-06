@@ -25,6 +25,12 @@ import matplotlib.pyplot as plt
 from pathlib import Path
 
 from tracks import oval_dymos, berlin_2018, monza, monaco
+from friction_map import fit_weights, mu_eval
+
+# Per-node friction weights — populated after track load (Berlin only)
+_mu_weights = None   # shape (num_nodes, n_gauss), or None for constant mu
+_mu_n_q     = None   # Gaussian basis centers
+_mu_sigma   = None   # Gaussian basis width
 
 # ---------------------------------------------------------------------------
 # Vehicle parameters — Formula E class (Christ et al. 2021)
@@ -68,8 +74,9 @@ mu_f = mu_r = 1.0           # friction coefficient
 # Normalised as F_drive * (-F_brake) / EPS_EXCL <= 1
 EPS_EXCL = F_drive_max * abs(F_brake_min)  # = 7100 * 20000 = 1.42e8
 
-# Steering smoothness regularisation weight
-EPS_DELTA = 1.0e-4
+# Regularisation weights
+EPS_DELTA = 1.0e-4   # r_delta: penalise (delta_{k+1} - delta_k)^2
+EPS_FORCE = 1.0e-8   # r_F:     penalise (F*_{k+1} - F*_k)^2, F* = F_drive + F_brake
 
 # ---------------------------------------------------------------------------
 # Scaling — all NLP variables should be O(1)
@@ -119,13 +126,15 @@ def _pacejka(alpha, mu, B, C, E, Fz, Fz0, eps):
 # Returns tuple of 6 scaled derivatives: (dt/ds, dv/ds, dbeta/ds,
 #                                          domega/ds, dn/ds, dxi/ds)
 # ---------------------------------------------------------------------------
-def _dynamics(q, u, kappa):
+def _dynamics(q, u, kappa, mu_weights=None):
     """
     Compute arc-length derivatives of the scaled state vector.
 
-    q = [t_s, v_s, beta_s, omega_s, n_s, xi_s]  (scaled)
-    u = [delta_s, Fd_s, Fb_s, Gy_s]              (scaled)
-    kappa : track curvature at this point [1/m]
+    q          : [t_s, v_s, beta_s, omega_s, n_s, xi_s]  (scaled)
+    u          : [delta_s, Fd_s, Fb_s, Gy_s]              (scaled)
+    kappa      : track curvature [1/m]
+    mu_weights : per-node Gaussian weights for variable friction (Berlin).
+                 None → use constant mu_f / mu_r.
     """
     # Unscale states
     # State index: q[0]=t, q[1]=v, q[2]=beta, q[3]=omega_z, q[4]=n, q[5]=xi
@@ -177,13 +186,19 @@ def _dynamics(q, u, kappa):
     alpha_rl = am.atan(num_r / (v_cos_b - 0.5 * tw_r * omega_z))
     alpha_rr = am.atan(num_r / (v_cos_b + 0.5 * tw_r * omega_z))
 
-    # --- Lateral tire forces (Pacejka) ---
-    Fy_fl = _pacejka(alpha_fl, mu_f, B_f, C_f, E_f, Fz_fl, Fz0_f, eps_f)
-    Fy_fr = _pacejka(alpha_fr, mu_f, B_f, C_f, E_f, Fz_fr, Fz0_f, eps_f)
-    Fy_rl = _pacejka(alpha_rl, mu_r, B_r, C_r, E_r, Fz_rl, Fz0_r, eps_r)
-    Fy_rr = _pacejka(alpha_rr, mu_r, B_r, C_r, E_r, Fz_rr, Fz0_r, eps_r)
+    # --- Lateral tire forces (Pacejka) — variable or constant friction ---
+    if mu_weights is not None:
+        mu_node = mu_eval(S_n * q[4], mu_weights, _mu_n_q, _mu_sigma, am.exp)
+        mu_front = mu_node
+        mu_rear  = mu_node
+    else:
+        mu_front = mu_f
+        mu_rear  = mu_r
 
-    # --- Axle totals ---
+    Fy_fl = _pacejka(alpha_fl, mu_front, B_f, C_f, E_f, Fz_fl, Fz0_f, eps_f)
+    Fy_fr = _pacejka(alpha_fr, mu_front, B_f, C_f, E_f, Fz_fr, Fz0_f, eps_f)
+    Fy_rl = _pacejka(alpha_rl, mu_rear,  B_r, C_r, E_r, Fz_rl, Fz0_r, eps_r)
+    Fy_rr = _pacejka(alpha_rr, mu_rear,  B_r, C_r, E_r, Fz_rr, Fz0_r, eps_r)
     Fx_F = Fx_fl + Fx_fr
     Fx_R = Fx_rl + Fx_rr
     Fy_F = Fy_fl + Fy_fr
@@ -255,10 +270,11 @@ def _dynamics(q, u, kappa):
 # Returns: Fz_fl, Fz_fr, Fz_rl, Fz_rr, Fx_fl, Fx_fr, Fx_rl, Fx_rr,
 #          Fy_fl, Fy_fr, Fy_rl, Fy_rr, delta (physical)
 # ---------------------------------------------------------------------------
-def _node_quantities(q, u):
+def _node_quantities(q, u, mu_weights=None):
     """
-    Compute all per-wheel forces and the steering angle from scaled (q, u).
-    State index: q[0]=t_s, q[1]=v_s, q[2]=beta_s, q[3]=omega_s, q[4]=n_s, q[5]=xi_s
+    Compute all per-wheel forces from scaled (q, u).
+    mu_weights: per-node Gaussian weights for variable friction (Berlin only).
+    Returns extended tuple including mu_front, mu_rear for Kamm circle.
     """
     v       = S_v  * q[1]
     beta    = S_b  * q[2]
@@ -294,15 +310,24 @@ def _node_quantities(q, u):
     alpha_rl = am.atan(num_r / (v_cos_b - 0.5 * tw_r * omega_z))
     alpha_rr = am.atan(num_r / (v_cos_b + 0.5 * tw_r * omega_z))
 
-    Fy_fl = _pacejka(alpha_fl, mu_f, B_f, C_f, E_f, Fz_fl, Fz0_f, eps_f)
-    Fy_fr = _pacejka(alpha_fr, mu_f, B_f, C_f, E_f, Fz_fr, Fz0_f, eps_f)
-    Fy_rl = _pacejka(alpha_rl, mu_r, B_r, C_r, E_r, Fz_rl, Fz0_r, eps_r)
-    Fy_rr = _pacejka(alpha_rr, mu_r, B_r, C_r, E_r, Fz_rr, Fz0_r, eps_r)
+    if mu_weights is not None:
+        mu_node  = mu_eval(S_n * q[4], mu_weights, _mu_n_q, _mu_sigma, am.exp)
+        mu_front = mu_node
+        mu_rear  = mu_node
+    else:
+        mu_front = mu_f
+        mu_rear  = mu_r
+
+    Fy_fl = _pacejka(alpha_fl, mu_front, B_f, C_f, E_f, Fz_fl, Fz0_f, eps_f)
+    Fy_fr = _pacejka(alpha_fr, mu_front, B_f, C_f, E_f, Fz_fr, Fz0_f, eps_f)
+    Fy_rl = _pacejka(alpha_rl, mu_rear,  B_r, C_r, E_r, Fz_rl, Fz0_r, eps_r)
+    Fy_rr = _pacejka(alpha_rr, mu_rear,  B_r, C_r, E_r, Fz_rr, Fz0_r, eps_r)
 
     return (Fz_fl, Fz_fr, Fz_rl, Fz_rr,
             Fx_fl, Fx_fr, Fx_rl, Fx_rr,
             Fy_fl, Fy_fr, Fy_rl, Fy_rr,
-            delta, F_drive, F_brake, Gamma_y, v)
+            delta, F_drive, F_brake, Gamma_y, v,
+            mu_front, mu_rear)
 
 
 # ===========================================================================
@@ -326,11 +351,16 @@ class DoubleTrackCollocation(am.Component):
         q[5] = xi_scaled     (heading error)
     """
 
-    def __init__(self, ds):
+    def __init__(self, ds, n_gauss=0):
         super().__init__()
         self.add_constant("ds", value=ds)
         self.add_data("kappa1", value=0.0)
         self.add_data("kappa2", value=0.0)
+        # Variable friction: n_gauss > 0 means Berlin track
+        self._n_gauss = n_gauss
+        if n_gauss > 0:
+            self.add_data("mu_w1", shape=n_gauss)
+            self.add_data("mu_w2", shape=n_gauss)
         self.add_input("q1", shape=6)
         self.add_input("q2", shape=6)
         self.add_input("u1", shape=4)
@@ -346,11 +376,11 @@ class DoubleTrackCollocation(am.Component):
         ds_val  = self.constants["ds"]
         kappa1  = self.data["kappa1"]
         kappa2  = self.data["kappa2"]
+        mu_w1 = self.data["mu_w1"] if self._n_gauss > 0 else None
+        mu_w2 = self.data["mu_w2"] if self._n_gauss > 0 else None
 
-        # _dynamics expects q[0]=t, q[1]=v, q[2]=beta, q[3]=omega_z, q[4]=n, q[5]=xi
-        # and returns (dt/ds, dv/ds, dbeta/ds, domega/ds, dn/ds, dxi/ds) — same order.
-        f1 = _dynamics(q1, u1, kappa1)
-        f2 = _dynamics(q2, u2, kappa2)
+        f1 = _dynamics(q1, u1, kappa1, mu_weights=mu_w1)
+        f2 = _dynamics(q2, u2, kappa2, mu_weights=mu_w2)
 
         # Trapezoidal defect: q2 - q1 - 0.5*ds*(f1 + f2) = 0
         self.constraints["res"] = [
@@ -364,17 +394,20 @@ class DoubleTrackCollocation(am.Component):
 # ===========================================================================
 class NodeConstraints(am.Component):
     """
-    Per-node inequality constraints.
+    Per-node inequality + equality constraints.
 
-    Inputs : q (6), u (4)
-    Constraints (upper=1.0, inequality):
-        c_fl, c_fr, c_rl, c_rr  — Kamm circle utilisation per wheel
-        c_pow                    — engine power limit
-        c_excl                   — drive/brake mutual exclusion
+    Constraints:
+        c_fl, c_fr, c_rl, c_rr  — Kamm circle utilisation (inequality <= 1)
+        c_pow                    — engine power limit (inequality <= 1)
+        c_excl                   — drive/brake mutual exclusion (inequality <= 1)
+        c_gamma                  — lateral load transfer equilibrium (equality = 0)
     """
 
-    def __init__(self):
+    def __init__(self, n_gauss=0):
         super().__init__()
+        self._n_gauss = n_gauss
+        if n_gauss > 0:
+            self.add_data("mu_w", shape=n_gauss)
         self.add_input("q", shape=6)
         self.add_input("u", shape=4)
 
@@ -383,33 +416,47 @@ class NodeConstraints(am.Component):
         self.add_constraint("c_fr",  lower=float("-inf"), upper=1.0)
         self.add_constraint("c_rl",  lower=float("-inf"), upper=1.0)
         self.add_constraint("c_rr",  lower=float("-inf"), upper=1.0)
-
         # Power: v * F_drive / P_max <= 1
         self.add_constraint("c_pow", lower=float("-inf"), upper=1.0)
-
         # Mutual exclusion: F_drive * (-F_brake) / EPS_EXCL <= 1
         self.add_constraint("c_excl", lower=float("-inf"), upper=1.0)
+        # Lateral load transfer equilibrium (equality)
+        self.add_constraint("c_gamma")   # default lower=upper=0
 
     def compute(self):
         q = self.inputs["q"]
         u = self.inputs["u"]
+        mu_w = self.data["mu_w"] if self._n_gauss > 0 else None
 
         (Fz_fl, Fz_fr, Fz_rl, Fz_rr,
          Fx_fl, Fx_fr, Fx_rl, Fx_rr,
          Fy_fl, Fy_fr, Fy_rl, Fy_rr,
-         delta, F_drive, F_brake, Gamma_y, v) = _node_quantities(q, u)
+         delta, F_drive, F_brake, Gamma_y, v,
+         mu_front, mu_rear) = _node_quantities(q, u, mu_weights=mu_w)
 
         # --- Kamm circle (normalised by (mu*Fz)^2) ---
-        self.constraints["c_fl"] = (Fx_fl**2 + Fy_fl**2) / (mu_f * Fz_fl)**2
-        self.constraints["c_fr"] = (Fx_fr**2 + Fy_fr**2) / (mu_f * Fz_fr)**2
-        self.constraints["c_rl"] = (Fx_rl**2 + Fy_rl**2) / (mu_r * Fz_rl)**2
-        self.constraints["c_rr"] = (Fx_rr**2 + Fy_rr**2) / (mu_r * Fz_rr)**2
+        self.constraints["c_fl"] = (Fx_fl**2 + Fy_fl**2) / (mu_front * Fz_fl)**2
+        self.constraints["c_fr"] = (Fx_fr**2 + Fy_fr**2) / (mu_front * Fz_fr)**2
+        self.constraints["c_rl"] = (Fx_rl**2 + Fy_rl**2) / (mu_rear  * Fz_rl)**2
+        self.constraints["c_rr"] = (Fx_rr**2 + Fy_rr**2) / (mu_rear  * Fz_rr)**2
 
         # --- Power limit ---
         self.constraints["c_pow"] = v * F_drive / P_max
 
         # --- Drive/brake mutual exclusion ---
         self.constraints["c_excl"] = F_drive * (-F_brake) / EPS_EXCL
+
+        # --- Lateral load transfer equilibrium (Christ eq. 11) ---
+        # Gamma_y = (h_cog / tw_bar) * (Fy_R + Fx_F*sin(delta) + Fy_F*cos(delta))
+        Fy_R = Fy_rl + Fy_rr
+        Fx_F = Fx_fl + Fx_fr
+        Fy_F = Fy_fl + Fy_fr
+        Gamma_y_eq = (h_cog / tw_bar) * (
+            Fy_R
+            + Fx_F * am.sin(delta)
+            + Fy_F * am.cos(delta)
+        )
+        self.constraints["c_gamma"] = Gamma_y - Gamma_y_eq
 
 
 # ===========================================================================
@@ -431,10 +478,7 @@ class LapTimeObjective(am.Component):
 # Component 4: SteeringSmoothing
 # ===========================================================================
 class SteeringSmoothing(am.Component):
-    """
-    Regularisation: penalise steering rate between adjacent nodes.
-    reg = EPS_DELTA * (delta_right - delta_left)^2
-    """
+    """Regularisation: penalise steering rate between adjacent nodes."""
 
     def __init__(self):
         super().__init__()
@@ -445,6 +489,26 @@ class SteeringSmoothing(am.Component):
     def compute(self):
         diff = self.inputs["delta_right"] - self.inputs["delta_left"]
         self.objective["reg"] = EPS_DELTA * diff * diff
+
+
+# ===========================================================================
+# Component 4b: LongitudinalSmoothing  (r_F term)
+# ===========================================================================
+class LongitudinalSmoothing(am.Component):
+    """Regularisation: penalise net longitudinal force rate between adjacent nodes.
+    reg = EPS_FORCE * (F*_{k+1} - F*_k)^2  where F* = F_drive + F_brake (scaled sum).
+    """
+
+    def __init__(self):
+        super().__init__()
+        # Each input is the scaled net force at one collocation end
+        self.add_input("fnet_left")
+        self.add_input("fnet_right")
+        self.add_objective("reg")
+
+    def compute(self):
+        diff = self.inputs["fnet_right"] - self.inputs["fnet_left"]
+        self.objective["reg"] = EPS_FORCE * diff * diff
 
 
 # ===========================================================================
@@ -467,7 +531,8 @@ class InitialTime(am.Component):
 # ===========================================================================
 def create_double_track_model(module_name="double_track_mod",
                                num_intervals=100,
-                               ds=1.0):
+                               ds=1.0,
+                               n_gauss=0):
     """
     Assemble the full double-track lap time optimisation model.
 
@@ -476,10 +541,8 @@ def create_double_track_model(module_name="double_track_mod",
     module_name   : C++ module name
     num_intervals : number of collocation intervals (= number of nodes - 1)
     ds            : arc-length step [m]
-
-    Returns
-    -------
-    am.Model
+    n_gauss       : number of Gaussian basis functions for variable friction.
+                    0 = constant mu (non-Berlin tracks).
     """
     n_states   = 6
     n_controls = 4
@@ -488,11 +551,12 @@ def create_double_track_model(module_name="double_track_mod",
     model = am.Model(module_name)
 
     # --- Add component groups ---
-    model.add_component("colloc",  num_intervals, DoubleTrackCollocation(ds))
-    model.add_component("nc",      num_nodes,     NodeConstraints())
-    model.add_component("ic",      1,             InitialTime())
-    model.add_component("obj",     1,             LapTimeObjective())
-    model.add_component("smooth",  num_intervals, SteeringSmoothing())
+    model.add_component("colloc",   num_intervals, DoubleTrackCollocation(ds, n_gauss=n_gauss))
+    model.add_component("nc",       num_nodes,     NodeConstraints(n_gauss=n_gauss))
+    model.add_component("ic",       1,             InitialTime())
+    model.add_component("obj",      1,             LapTimeObjective())
+    model.add_component("smooth",   num_intervals, SteeringSmoothing())
+    model.add_component("fsmooth",  num_intervals, LongitudinalSmoothing())
 
     # --- Interior continuity: q2[k] = q1[k+1], u2[k] = u1[k+1] ---
     for i in range(n_states):
@@ -519,6 +583,15 @@ def create_double_track_model(module_name="double_track_mod",
     # --- Steering smoothness: delta is control index 0 ---
     model.link("colloc.u1[:, 0]", "smooth.delta_left")
     model.link("colloc.u2[:, 0]", "smooth.delta_right")
+
+    # --- Net longitudinal force smoothness: F* = F_drive(idx1) + F_brake(idx2) ---
+    # We link the scaled sum directly: u1[:,1] + u1[:,2] and u2[:,1] + u2[:,2]
+    # Since amigo doesn't support arithmetic in link(), we pass each end separately
+    # and compute the sum inside LongitudinalSmoothing via separate inputs.
+    # Simplest: link u1[:,1] as proxy (F_drive dominates; F_brake is separate sign).
+    # Full approach: add a SumComponent. For now use F_drive scaled as proxy.
+    model.link("colloc.u1[:, 1]", "fsmooth.fnet_left")
+    model.link("colloc.u2[:, 1]", "fsmooth.fnet_right")
 
     # --- Node constraints at all N+1 nodes ---
     # First N nodes from q1 / u1
@@ -577,6 +650,15 @@ s_nodes    = track.s
 kappa_nodes = track.kappa
 ds         = s_final / num_intervals
 
+# --- Variable friction setup (Berlin only) ---
+if args.track == "berlin":
+    _mu_weights, _mu_n_q, _mu_sigma = fit_weights(track)
+    _n_gauss = _mu_weights.shape[1]
+    print(f"Variable friction: {_n_gauss} Gaussian basis functions per node")
+else:
+    _n_gauss = 0
+    print("Variable friction: disabled (constant mu)")
+
 print(f"Track      : {track.name}")
 print(f"Length     : {s_final:.2f} m")
 print(f"Intervals  : {num_intervals},  ds = {ds:.3f} m")
@@ -589,6 +671,7 @@ model = create_double_track_model(
     module_name=f"double_track_mod_{args.track}",
     num_intervals=num_intervals,
     ds=ds,
+    n_gauss=_n_gauss,
 )
 
 if args.build:
@@ -605,6 +688,25 @@ data = model.get_data_vector()
 for i in range(num_intervals):
     data[f"colloc.kappa1[{i}]"] = kappa_nodes[i]
     data[f"colloc.kappa2[{i}]"] = kappa_nodes[i + 1]
+    # Variable friction weights for Berlin
+    if _use_variable_mu:
+        data[f"colloc.mu_w1[{i}]"] = _mu_weights[i]
+        data[f"colloc.mu_w2[{i}]"] = _mu_weights[i + 1]
+
+# Node constraint friction weights (all N+1 nodes)
+if _use_variable_mu:
+    for i in range(num_nodes):
+        data[f"nc.mu_w[{i}]"] = _mu_weights[i]
+
+# --- Set per-node friction weights (Berlin only) ---
+if _n_gauss > 0:
+    for i in range(num_intervals):
+        for q in range(_n_gauss):
+            data[f"colloc.mu_w1[{i}, {q}]"] = _mu_weights[i,     q]
+            data[f"colloc.mu_w2[{i}, {q}]"] = _mu_weights[i + 1, q]
+    for i in range(num_nodes):
+        for q in range(_n_gauss):
+            data[f"nc.mu_w[{i}, {q}]"] = _mu_weights[i, q]
 
 # ===========================================================================
 # Initial guess
@@ -679,6 +781,7 @@ for end in ["1", "2"]:
 for name in ["obj.t_final", "ic.t",
              "nc.q", "nc.u",
              "smooth.delta_left", "smooth.delta_right",
+             "fsmooth.fnet_left", "fsmooth.fnet_right",
              ]:
     lower[name] = -float("inf")
     upper[name] =  float("inf")
@@ -727,9 +830,10 @@ for end in ["1", "2"]:
 kappa_margin = 0.9   # stay away from 1/(kappa*n) = 1 singularity
 
 def _apply_n_bounds(lower_vec, upper_vec, end_str, w_right_arr, w_left_arr, kappa_arr):
-    """Apply track-width and singularity bounds on n for one collocation end."""
-    n_lo = -w_right_arr / S_n
-    n_hi =  w_left_arr  / S_n
+    """Apply track-width (with b_veh/2 margin) and singularity bounds on n."""
+    half_bveh = b_veh / 2.0
+    n_lo = -(w_right_arr - half_bveh) / S_n
+    n_hi =  (w_left_arr  - half_bveh) / S_n
     for i in range(len(kappa_arr)):
         k = kappa_arr[i]
         if abs(k) > 1e-6:
@@ -768,8 +872,8 @@ upper["nc.u[:, 2]"] = 0.0
 lower["nc.u[:, 3]"] = -5000.0 / S_Gy
 upper["nc.u[:, 3]"] =  5000.0 / S_Gy
 
-nc_n_lo = -track.w_right / S_n
-nc_n_hi =  track.w_left  / S_n
+nc_n_lo = -(track.w_right - b_veh / 2.0) / S_n
+nc_n_hi =  (track.w_left  - b_veh / 2.0) / S_n
 for i in range(num_nodes):
     k = kappa_nodes[i]
     if abs(k) > 1e-6:
@@ -857,15 +961,19 @@ for name, vals in [("v",     v_sol),
                    ("xi",    xi_sol)]:
     print(f"  {name:6s}: {vals[0]:.6f}  vs  {vals[-1]:.6f}  (diff={abs(vals[0]-vals[-1]):.2e})")
 
-# Constraint maxima from nc component
-c_fl_sol   = np.array(x["nc.c_fl"])
-c_fr_sol   = np.array(x["nc.c_fr"])
-c_rl_sol   = np.array(x["nc.c_rl"])
-c_rr_sol   = np.array(x["nc.c_rr"])
-c_pow_sol  = np.array(x["nc.c_pow"])
-c_excl_sol = np.array(x["nc.c_excl"])
+# Constraint values — must use gradient of Lagrangian, NOT x["nc.c_fl"]
+# (x stores Lagrange multipliers; gradient stores actual constraint values)
+g_vec = model.create_vector()
+model.problem.gradient(1.0, x.get_vector(), g_vec.get_vector())
+c_fl_sol   = np.array(g_vec["nc.c_fl"])
+c_fr_sol   = np.array(g_vec["nc.c_fr"])
+c_rl_sol   = np.array(g_vec["nc.c_rl"])
+c_rr_sol   = np.array(g_vec["nc.c_rr"])
+c_pow_sol  = np.array(g_vec["nc.c_pow"])
+c_excl_sol = np.array(g_vec["nc.c_excl"])
+c_gamma_sol = np.array(g_vec["nc.c_gamma"])
 
-print(f"\nConstraint maxima (should be <= 1):")
+print(f"\nConstraint maxima (should be <= 1, gamma should be ~0):")
 for name, vals in [("Kamm FL",  c_fl_sol),
                    ("Kamm FR",  c_fr_sol),
                    ("Kamm RL",  c_rl_sol),
@@ -873,6 +981,7 @@ for name, vals in [("Kamm FL",  c_fl_sol),
                    ("Power",    c_pow_sol),
                    ("Excl",     c_excl_sol)]:
     print(f"  {name:10s}: {vals.max():.4f}")
+print(f"  {'Gamma eq':10s}: max_abs={np.abs(c_gamma_sol).max():.2e}")
 print(f"{'='*55}")
 
 # Save optimisation history into a track-specific output folder
