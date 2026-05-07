@@ -23,7 +23,16 @@ include/amigo_include_paths.h
 # Images and documents (keep website images)
 *.png
 !website/docs/**/*.png
+# Allow report figures and specific output plots
+!examples/report/figures/*.png
+!examples/race_double_track/misc/pacejka_curves.png
+!examples/race_double_track/misc/pacejka_degression.png
+!examples/race_double_track/misc/track_layouts.png
+!examples/race_double_track/results_berlin_100/*.png
+!examples/race_double_track/results_monza_100/*.png
 *.pdf
+# Allow the final report PDF
+!examples/report/*.pdf
 *.jpg
 *.jpeg
 *.svg
@@ -56,6 +65,9 @@ env/
 /examples/**/*.cpp
 /examples/**/*.so
 /examples/**/*.json
+# Allow results JSON files
+!examples/race_double_track/results_berlin_100/*.json
+!examples/race_double_track/results_monza_100/*.json
 /examples/**/*.pyd
 /examples/**/*.html
 /examples/**/*.js
@@ -66,6 +78,8 @@ env/
 /examples/**/_amigo_build/
 /examples/**/*.inp
 /examples/**/*.tex
+# Allow report tex file
+!examples/report/*.tex
 /examples/**/*.tikz
 /examples/raceproject/
 /examples/river_crossing/

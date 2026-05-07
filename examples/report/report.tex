@@ -1,0 +1,356 @@
+\documentclass[sigconf, nonacm]{acmart}
+
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{float}
+\usepackage{titlesec}
+% \titlespacing*{command}{left}{before}{after}
+\titlespacing*{\section}{0pt}{1.2ex plus 1ex minus .2ex}{0.8ex plus .2ex}
+\titlespacing*{\subsection}{0pt}{1.0ex plus 1ex minus .2ex}{0.5ex plus .2ex}
+
+
+\title{Race Car Minimum Lap Time Optimization Using\\
+       Direct Collocation and a Double-Track Vehicle Model}
+
+\author{Mahin Matlapudi}
+\affiliation{%
+  \institution{Georgia Institute of Technology}
+  \department{AE6310 --- Optimal Control and Estimation}
+}
+\email{mmatlapudi6.gatech.edu}
+
+\begin{document}
+
+\begin{abstract}
+This paper presents the implementation and solution of the minimum lap time problem (MLTP) for a Formula~E class racing vehicle using direct collocation and nonlinear programming. The vehicle is modeled as a planar rigid body with a double-track configuration, treating all four wheels independently. Lateral tire forces are computed using an extended Pacejka Magic Formula with load-dependent friction degression. The track is described in curvilinear coordinates with arc length as the independent variable, so that lap time becomes the quantity to be minimized. The continuous optimal control problem is transcribed into a finite-dimensional nonlinear program (NLP) using trapezoidal direct collocation and solved with the Amigo interior-point solver. Track centerline data is preprocessed using spline-based curvature smoothing, replacing the conventional Gaussian kernel approach to produce analytically differentiable curvature profiles. For Berlin, variable tyre-road friction coefficients are incorporated via Gaussian basis function regression fitted to a synthetic friction map. The optimization is conducted on two circuits: the Berlin 2018 Formula~E street circuit and the Autodromo Nazionale Monza. Berlin converges to a lap time of \SI{78.89}{\second} (target $\approx$\SI{86}{\second}) in 52 iterations and \SI{8.3}{\second}, and Monza to \SI{150.19}{\second} in 73 iterations and \SI{13.1}{\second}. The results demonstrate that the optimal control approach successfully discovers racing lines satisfying all physical constraints including Kamm's friction circle (utilization up to 99.8\%), engine power limits, and track boundaries. Challenges include sensitivity to local minima, NLP variable scaling, and numerical difficulties at higher mesh resolutions. The comparative analysis reveals that Monza's high-speed layout produces a power-limited solution while Berlin's tight street circuit demands aggressive braking and cornering.
+\end{abstract}
+
+\maketitle
+
+%% ============================================================
+\section{Problem Formulation}
+\label{sec:formulation}
+%% ============================================================
+
+\subsection{Curvilinear Coordinate System}
+
+The track is described using arc length $s$ along the centerline as the independent variable. The vehicle position is characterized by lateral displacement $n$ (positive left) and heading error $\xi$ relative to the track tangent. The curvature $\kappa(s)$ is computed from the smoothed centerline geometry. The change of independent variable from time $t$ to arc length $s$ introduces the \emph{slowness factor}:
+\begin{equation}
+  S_F = \frac{dt}{ds} = \frac{1 - n\kappa}{v\cos(\xi + \beta)}
+\end{equation}
+so that the total lap time becomes $T_{\text{lap}} = \int_0^{s_f} S_F \, ds$, and all state equations are converted via $d\mathbf{x}/ds = S_F \cdot \mathbf{f}(\mathbf{x},\mathbf{u})$.
+
+\subsection{State and Control Variables}
+
+The state vector $\mathbf{x} = [v,\; \beta,\; \omega_z,\; n,\; \xi]^T$ contains vehicle speed (\si{\meter\per\second}), body sideslip angle (\si{\radian}), yaw rate (\si{\radian\per\second}), lateral displacement (\si{\meter}), and heading error (\si{\radian}). The control vector $\mathbf{u} = [\delta,\; F_{\text{drive}},\; F_{\text{brake}},\; \Gamma_y]^T$ contains front steering angle, total driving ($\geq 0$) and braking ($\leq 0$) forces (kept separate to avoid non-smooth switching), and lateral load transfer moment.
+
+\subsection{Double-Track Vehicle Dynamics}
+
+The double-track model treats all four wheels $ij$ ($i\in\{f,r\}$, $j\in\{l,r\}$) independently, capturing asymmetric tire loading during combined cornering and acceleration. Normal loads include gravitational, longitudinal load transfer, aerodynamic downforce, and lateral load transfer $\Gamma_y$ contributions. Lateral tire forces use the extended Pacejka Magic Formula with load-dependent friction degression ($\varepsilon \leq 0$):
+\begin{equation}
+  F_{y,ij} = \mu_{ij} F_{z,ij}\!\left(1 + \varepsilon_i \frac{F_{z,ij}}{F_{z0,i}}\right)\sin\!\Big(C_i \arctan\!\big(B_i\alpha_{ij} - E_i(B_i\alpha_{ij} - \arctan(B_i\alpha_{ij}))\big)\Big)
+\end{equation}
+The equations of motion in the time domain are:
+\begin{align}
+\dot{v} &=
+\begin{aligned}[t]
+  \frac{1}{m}\big[ &F_x^R\cos\beta + F_x^F\cos(\delta-\beta) \\
+  &\quad + F_y^R\sin\beta - F_y^F\sin(\delta-\beta) - F_{\text{drag}}\cos\beta\big]
+\end{aligned} \\[4pt]
+\dot{\beta} &=
+\begin{aligned}[t]
+  -\omega_z + \frac{1}{mv}\big[ &-F_x^R\sin\beta + F_x^F\sin(\delta-\beta) \\
+  &\quad + F_y^R\cos\beta + F_y^F\cos(\delta-\beta) + F_{\text{drag}}\sin\beta\big]
+\end{aligned} \\[4pt]
+\dot{\omega}_z &=
+\begin{aligned}[t]
+  \frac{1}{J_{zz}}\Big[ &(F_{x,rr}-F_{x,rl})\tfrac{t_{w,r}}{2} - F_y^R l_r \\
+  &\quad + \big((F_{x,fr}-F_{x,fl})\cos\delta + (F_{y,fl}-F_{y,fr})\sin\delta\big)\tfrac{t_{w,f}}{2} \\
+  &\quad + F_y^F l_f\Big]
+\end{aligned}
+\end{align}
+where $F_{\text{drag}} = \tfrac{1}{2}c_d\rho A v^2$. The curvilinear state equations $(\dot{s}, \dot{n}, \dot{\xi})$ follow Christ et al.~\cite{christ2021} and are converted to the arc-length domain via $d\mathbf{x}/ds = S_F \cdot \mathbf{f}(\mathbf{x},\mathbf{u})$.
+
+\subsection{Optimal Control Problem}
+
+The complete OCP over arc-length interval $[0, s_f]$ is:
+\begin{align}
+  \min_{\mathbf{x},\mathbf{u}} \quad & \int_0^{s_f} S_F \, ds + J_{\text{reg}} \label{eq:obj} \\
+  \text{s.t.} \quad & \frac{d\mathbf{x}}{ds} = S_F \cdot \mathbf{f}(\mathbf{x}, \mathbf{u}) \label{eq:dyn} \\
+  & F_{x,ij}^2 + F_{y,ij}^2 \leq (\mu_{ij} F_{z,ij})^2 \quad \forall\, ij \label{eq:kamm} \\
+  & v \cdot F_{\text{drive}} \leq P_{\max}, \quad F_{\text{drive}} \cdot F_{\text{brake}} \leq \epsilon \label{eq:power} \\
+  & -N_r(s) + \tfrac{b_{\text{veh}}}{2} \leq n(s) \leq N_l(s) - \tfrac{b_{\text{veh}}}{2} \label{eq:track} \\
+  & \mathbf{x}(0) = \mathbf{x}(s_f) \label{eq:periodic}
+\end{align}
+The regularization term $J_{\text{reg}} = r_\delta \sum_{k=0}^{N-1}(\delta_{k+1}-\delta_k)^2 + r_F \sum_{k=0}^{N-1}(F^*_{k+1}-F^*_k)^2$ penalizes large steering and net longitudinal force rate variations, where $F^* = F_{\text{drive}} + F_{\text{brake}}$. Constraint~\eqref{eq:kamm} is Kamm's friction circle, \eqref{eq:power} are engine power and drive/brake exclusion limits, \eqref{eq:track} enforces track boundaries with vehicle half-width offset $b_{\text{veh}}/2 = \SI{1}{\meter}$, and \eqref{eq:periodic} enforces periodicity for a closed circuit.
+
+\textbf{Lateral load transfer equilibrium.} The control variable $\Gamma_y$ must satisfy the lateral force balance:
+\begin{equation}
+  \Gamma_y = \frac{h_{\text{cog}}}{\bar{t}_w}\Big(F_{y,rl}+F_{y,rr}+(F_{x,fl}+F_{x,fr})\sin\delta+(F_{y,fl}+F_{y,fr})\cos\delta\Big)
+\end{equation}
+where $\bar{t}_w = \tfrac{1}{2}(t_{w,f}+t_{w,r})$ is the mean track width. This is enforced as a relaxed inequality band $|\Gamma_y - \Gamma_{y,\text{eq}}|/S_{\Gamma} \leq 0.1$ for numerical stability.
+
+\textbf{Variable tyre-road friction (Berlin only).} Following Christ et al., the friction coefficient at each node is approximated as a continuous function of lateral displacement $n$ using a Gaussian basis function regression:
+\begin{equation}
+  \mu_k(n) = \sum_{q=1}^{n_{\text{gauss}}} w_{k,q} \exp\!\left(-\frac{(n - n_q)^2}{2\sigma^2}\right)
+\end{equation}
+with $n_{\text{gauss}}=5$ basis functions uniformly spanning $[-5, 5]$\,m and $\sigma=2.5$\,m. Weights $w_{k,q}$ are fitted offline via Tikhonov-regularized least squares to a synthetic friction map with a Gaussian low-$\mu$ patch ($\mu_{\min}=0.80$) centered at $(250, 50)$\,m in track coordinates. The resulting $\mu_k(n)$ is passed as constant data to each collocation and node-constraint component, and evaluated symbolically inside \texttt{compute()} using \texttt{am.exp} so that Amigo's automatic differentiation propagates through the friction model. For Monza, a constant $\mu=1.0$ is used.
+
+\textbf{Actuator rate limits.} The course notes also discuss explicit actuator slew-rate constraints (e.g., bounds on $|d\delta/dt|$, $|dF_{\text{drive}}/dt|$, and $|dF_{\text{brake}}/dt|$). These can be incorporated by converting $s$-domain differences into time rates using $dt/ds = S_F$. In practice, enforcing these as hard inequality constraints substantially increased solver sensitivity and reduced robustness to warm-start initialization; therefore, the final results reported here rely on steering-rate regularization rather than explicit actuator-rate constraints.
+
+\subsection{Direct Collocation Transcription}
+
+The continuous OCP is transcribed using trapezoidal collocation with $N=100$ equal arc-length intervals $\Delta s = s_f/N$. At each node $k$, the decision variables are $\mathbf{x}_k \in \mathbb{R}^5$ and $\mathbf{u}_k \in \mathbb{R}^4$, giving $9N$ total NLP variables. Dynamics are enforced through defect constraints:
+\begin{equation}
+  \mathbf{x}_{k+1} - \mathbf{x}_k - \frac{\Delta s}{2}\big(\mathbf{f}(\mathbf{x}_k, \mathbf{u}_k, \kappa_k) + \mathbf{f}(\mathbf{x}_{k+1}, \mathbf{u}_k, \kappa_{k+1})\big) = \mathbf{0}
+\end{equation}
+The resulting NLP has $9N$ variables and $7N$ constraints per interval, including 5 collocation defects, 4 Kamm circle inequalities, power and exclusion constraints, and track boundary bounds. All variables are scaled to $\mathcal{O}(1)$; a track-specific factor $S_t \approx s_{\text{total}}/v_{\max}$ keeps the time state of order unity.
+
+%% ============================================================
+\section{Track Data Processing}
+\label{sec:tracks}
+%% ============================================================
+
+\subsection{Spline-Based Curvature Smoothing}
+
+Raw GPS centerline data exhibits high-frequency noise that degrades optimizer performance. The conventional Gaussian kernel approach applies convolution to finite-difference curvature --- a two-step process that compounds errors and can introduce ringing artifacts near sharp corners. Instead, a quintic periodic smoothing spline is fitted directly to the $(x, y)$ coordinates using \texttt{scipy.interpolate.splprep}, and curvature is computed analytically:
+\begin{equation}
+  \kappa = \frac{x'y'' - y'x''}{(x'^2 + y'^2)^{3/2}}
+\end{equation}
+This produces a smooth, analytically differentiable curvature profile in a single step. The smoothing parameter $s_{\text{smooth}}$ controls the fidelity--smoothness trade-off.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/smoothing_comparison.png}
+  \caption{Berlin 2018 (left) and Monza from GeoJSON (right). Top: raw, Gaussian ($\sigma=\SI{3}{\meter}$), and splines with $s_{\text{smooth}}\in\{0.1,1.0,5.0\}$. Middle: zoomed corners (raw, Gaussian, $s=0.1$, $1.0$; Monza window centered on max $|\kappa|$ for $s=0.1$). Bottom: $|d\kappa/ds|$ for Gaussian and splines $s=0.1$, $1.0$.}
+  \label{fig:smoothing}
+\end{figure}
+
+We use $s_{\text{smooth}}=0.1$ for all runs. Figure~\ref{fig:smoothing} compares this setting to heavier \texttt{splprep} weights ($s=1.0$, $5.0$) and to a Gaussian-smoothed ($\sigma=\SI{3}{\meter}$) curvature reference derived from the same centerline. In the zoom panels, $s=0.1$ tracks that reference and preserves peak corner curvature, whereas larger $s$ rounds chicanes and lowers peak $|\kappa|$---geometric distortion that would make the path artificially easy even though it can reduce a global $|d\kappa/ds|$ metric. We therefore select $s_{\text{smooth}}$ by \emph{geometric agreement} with the reference and with the visible corner structure, not by minimizing $|d\kappa/ds|$ alone. Values below $0.1$ still exhibited high-frequency noise in $\kappa(s)$ that degraded NLP conditioning.
+
+The \textbf{Berlin 2018} circuit was loaded from the TUMFTM repository (CSV format) and smoothed with $s_{\text{smooth}}=0.1$, then resampled to 101 arc-length nodes. Recovered track length: \SI{2335}{\meter} ($<1\%$ error). Curvature range: $-0.11$ to \SI{0.09}{\per\meter}, reflecting tight hairpins. The \textbf{Monza} layout was loaded from the \texttt{bacinger/f1-circuits} GeoJSON repository, projected to a local Cartesian frame via equirectangular approximation, and assigned a constant half-width of \SI{6}{\meter}. Recovered track length: \SI{5789}{\meter} ($<0.1\%$ error vs.\ official \SI{5793}{\meter}). Curvature range: $-0.016$ to \SI{0.037}{\per\meter}, confirming Monza's predominantly straight layout.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/track_layouts.png}
+  \caption{Track layouts with spline-smoothed centerlines and boundaries used for the optimization.}
+  \label{fig:track_layouts}
+\end{figure}
+
+
+
+
+%% ============================================================
+\section{Vehicle Model Verification}
+\label{sec:verification}
+%% ============================================================
+
+Vehicle parameters correspond to a Formula~E class car from Christ et al.~\cite{christ2021} (see Appendix~A). Figure~\ref{fig:pacejka} shows the lateral force characteristics across normal loads of 2--8\,kN. The front tire ($B=9.62$) reaches peak force at a smaller slip angle than the rear ($B=8.62$), reflecting higher cornering stiffness. Both exhibit the characteristic S-shaped Magic Formula curve.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/pacejka_curves.png}
+  \caption{Extended Pacejka $F_y$ vs.\ slip angle $\alpha$ for front (left) and rear (right) tires at normal loads of 2--8\,kN. Higher loads produce larger peak forces with diminishing returns due to load degression ($\varepsilon < 0$).}
+  \label{fig:pacejka}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/pacejka_depression.png}
+  \caption{Load-dependent friction degression for front ($\varepsilon=-0.0813$) and rear ($\varepsilon=-0.1263$) tires. Grip grows sub-linearly with normal load; the rear exhibits stronger degression.}
+  \label{fig:degression}
+\end{figure}
+
+
+The load degression coefficient $\varepsilon < 0$ causes peak lateral force to grow sub-linearly with normal load. The rear tire ($\varepsilon = -0.1263$) exhibits stronger degression than the front ($\varepsilon = -0.0813$), which is critical for accurate load transfer modeling. In the converged Berlin solution, the normalized Kamm circle utilization $(F_{x,ij}^2 + F_{y,ij}^2)/(\mu_{ij} F_{z,ij})^2$ reaches up to 0.998 at the rear wheels, confirming the tires are being pushed to their physical limits at corner apices. The mean utilization across all nodes is approximately 0.45--0.60 for the rear axle and 0.43--0.45 for the front, consistent with a rear-wheel-drive vehicle ($k_{\text{drive}}=0$) where rear tires carry the combined longitudinal and lateral load.
+
+%% ============================================================
+\section{Optimization Results}
+\label{sec:results}
+%% ============================================================
+
+\subsection{Solver Configuration and Initial Guess}
+
+The NLP was solved using the Amigo interior-point method with the MUMPS sparse direct linear solver. The monotone barrier strategy was used with initial barrier parameter $\mu_0 = 0.1$ and convergence tolerance $10^{-3}$. The initial guess was a constant-speed trajectory at \SI{20}{\meter\per\second} with zero lateral offset and zero sideslip, with a small positive drive force to avoid singularities in the slowness factor. All state and control variables were scaled to $\mathcal{O}(1)$; the time state used a track-specific scaling factor $S_t \approx s_{\text{total}}/v_{\max}$ to keep the scaled variable of order unity throughout the optimization.
+
+\subsection{Berlin 2018 Formula E}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/berlin_track_final.png}
+  \caption{Optimal racing line for Berlin 2018, color-coded by vehicle speed. The car brakes hard (dark blue) into tight hairpins and accelerates (yellow) on straights. The racing line cuts inside at corner apices and runs wide on exits.}
+  \label{fig:berlin_line}
+\end{figure}
+
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/telemetry_berlin_final.png}
+  \caption{Berlin 2018 telemetry: speed $v(s)$, lateral offset $n(s)$, steering angle $\delta(s)$, drive/brake forces, lateral load transfer $\Gamma_y(s)$, and Kamm circle utilization vs.\ arc length.}
+  \label{fig:berlin_telemetry}
+\end{figure}
+
+
+
+The optimizer converged in 52 iterations (\SI{8.3}{\second} wall-clock) to a lap time of \SI{78.89}{\second} on the \SI{2335}{\meter} Berlin circuit with variable tyre-road friction active. Speed ranges from \SI{12.32}{\meter\per\second} at the tightest hairpins to \SI{42.48}{\meter\per\second} on the main straight. The optimal racing line uses the full track width, cutting inside at corner apices and running wide on exits --- consistent with the classic racing line strategy. Peak braking forces reach \SI{12556}{\newton} and steering angles up to \SI{19.90}{\degree}. Kamm circle utilization peaks at 0.998 on the rear axle, confirming the tires are operating at their friction limit in the tightest corners. Engine power utilization reaches 99.1\% on the main straight.
+
+\subsection{Autodromo Nazionale Monza}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/monza_track_final.png}
+  \caption{Optimal racing line for Monza, color-coded by vehicle speed. The car maintains near-maximum speed (\SI{42.5}{\meter\per\second}) throughout most of the lap, with brief braking zones at the chicanes.}
+  \label{fig:monza_line}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/telemetry_monza_final.png}
+  \caption{Monza telemetry: speed $v(s)$, lateral offset $n(s)$, steering angle $\delta(s)$, drive/brake forces, and Kamm circle utilization vs.\ arc length.}
+  \label{fig:monza_telemetry}
+\end{figure}
+
+The optimizer converged in 73 iterations (\SI{13.1}{\second} wall-clock) to a lap time of \SI{150.19}{\second} on the \SI{5790}{\meter} Monza circuit using constant $\mu=1.0$ and 100 collocation intervals ($\Delta s = \SI{57.9}{\meter}$). The speed profile ranges from \SI{10.87}{\meter\per\second} at the chicanes to \SI{42.48}{\meter\per\second} on the main straight, capturing the characteristic Monza braking zones. The maximum steering angle is \SI{13.69}{\degree} and peak braking force reaches \SI{8809}{\newton}. Kamm circle utilization peaks at 0.998, confirming the tires are at their friction limit in the chicanes. Engine power utilization reaches 98.6\% on the straights.
+
+%% ============================================================
+\section{Challenges and Modifications}
+\label{sec:challenges}
+%% ============================================================
+
+\textbf{Local minima sensitivity.} The NLP is highly nonconvex due to the nonlinear tire model and product terms in the dynamics. Cold starts from the same initial guess converge to different local minima, with Berlin lap times ranging from 77--92\,s across runs. A warm-starting strategy (reusing each successful solution as the next initial guess) ensures reproducibility.
+
+\textbf{Time state scaling.} A uniform $S_t=100$ caused Monza to converge to physically impossible lap times. Track-specific values ($S_t=60$ Berlin, $S_t=150$ Monza) resolved this; each track is compiled into a separate C++ Amigo module to bake the correct scaling into the automatic differentiation graph.
+
+\textbf{Lateral load transfer formulation.} The original formulation included $\Gamma_y$ with a hard equality constraint enforcing lateral force equilibrium. This caused Hessian singularity at 100 intervals (MUMPS \texttt{infog(1)=-6} errors) due to the tight coupling between $\Gamma_y$ and all four tire forces. Relaxing the equality to a tight inequality band ($|\text{residual}|/S_\Gamma \leq 0.1$) resolved the singularity while maintaining physical accuracy --- the residual at convergence is below $10^{-4}$.
+
+\textbf{Mesh refinement.} Attempts at 200--300 collocation intervals produced Filter+Restoration failures and exploding step sizes ($\|\mathbf{d}\|>10^{20}$). The 100-interval discretization provides the best accuracy--convergence balance. Warm-starting from coarser solutions did not resolve finer-mesh difficulties, suggesting a fundamental Hessian scaling issue at higher problem dimensions.
+
+%% ============================================================
+\section{Comparative Analysis}
+\label{sec:comparison}
+%% ============================================================
+
+Table~\ref{tab:results} summarizes the optimization results for both tracks.
+
+\begin{table}[H]
+\caption{Optimization results summary for Berlin 2018 and Monza}
+\label{tab:results}
+\begin{tabular}{lcc}
+\toprule
+Metric & Berlin 2018 & Monza \\
+\midrule
+Track length (\si{\meter})        & 2335   & 5790   \\
+Collocation intervals             & 100    & 100    \\
+Lap time (\si{\second})           & 78.89  & 150.19 \\
+Min speed (\si{\meter\per\second}) & 12.32 & 10.87  \\
+Max speed (\si{\meter\per\second}) & 42.48 & 42.48  \\
+Max braking force (\si{\newton})  & 12556  & 8809   \\
+Max steering angle (\si{\degree}) & 19.90  & 13.69  \\
+Max Kamm utilization              & 0.998  & 0.998  \\
+Max power utilization             & 0.991  & 0.986  \\
+Variable friction                 & Yes    & No     \\
+Solver iterations                 & 52     & 73     \\
+Computation time (\si{\second})   & 8.3    & 13.1   \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Track Characteristics and Driving Strategy}
+
+The two circuits represent opposite ends of the motorsport spectrum. Berlin is a tight street circuit with maximum curvature of \SI{0.11}{\per\meter} (minimum radius $\approx$\SI{9}{\meter}), requiring the vehicle to slow to \SI{11.13}{\meter\per\second} at the tightest hairpins. Monza is a high-speed permanent circuit with maximum curvature of only \SI{0.037}{\per\meter} (minimum radius $\approx$\SI{27}{\meter}), allowing the vehicle to maintain speeds above \SI{26.48}{\meter\per\second} throughout.
+
+\begin{itemize}
+  \item \textbf{Berlin} is braking-limited. Peak braking forces of \SI{12556}{\newton} (63\% of the \SI{20000}{\newton} maximum) are applied into the tight hairpins, with steering angles up to \SI{19.90}{\degree}. The minimum speed of \SI{12.32}{\meter\per\second} reflects significant time lost in corners. Rear Kamm utilization peaks at 0.998, confirming the tires are at their friction limit. Variable friction is active, with the optimizer routing around the low-$\mu$ patch near $(250, 50)$\,m.
+
+  \item \textbf{Monza} is power-limited on the straights but braking-limited at the chicanes. The vehicle brakes from $v_{\max}=\SI{42.5}{\meter\per\second}$ to \SI{10.87}{\meter\per\second} at the Variante del Rettifilo and Variante della Roggia, with peak braking forces of \SI{8809}{\newton}. Kamm utilization peaks at 0.998 in the chicanes, and engine power reaches 98.6\% on the long straights. The steering stays below \SI{13.69}{\degree}, reflecting the predominantly straight layout.
+\end{itemize}
+
+\subsection{Solver Performance}
+
+Berlin converged in 52 iterations vs.\ 73 for Monza. Both used warm-starts from coarser solutions. Both problems converged to NLP errors below $10^{-5}$, primal infeasibilities below $10^{-6}$, and complementarity below $10^{-5}$. Wall-clock solve times were \SI{8.3}{\second} for Berlin and \SI{13.1}{\second} for Monza, corresponding to \SI{0.160}{\second\per iteration} and \SI{0.179}{\second\per iteration} respectively.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/convergence_comparison_final.png}
+  \caption{KKT residual norm vs.\ iteration number for Berlin 2018 (52 iterations, warm-started) and Monza (120 iterations, warm-started from cold-start run). Both converge to residuals below $10^{-5}$. The non-monotone convergence path is characteristic of interior-point methods on nonconvex problems.}
+  \label{fig:convergence}
+\end{figure}
+
+
+\subsection{Comparison with Reference Values}
+
+The target lap time for Berlin 2018 is approximately \SI{86}{\second}. The obtained \SI{78.89}{\second} is within 8\% of this target. The result is slightly optimistic relative to the reference, which is attributed to: (1) the nonconvex NLP having multiple local minima --- the warm-start strategy consistently finds a good local minimum near 78--83\,s; (2) the 100-interval discretization introducing collocation error; and (3) the simplified tire model without combined slip, which allows the optimizer to exploit large sideslip angles (up to $\pm 11$\,\si{\degree}) that would not be physically achievable with a full combined-slip model. No reference value was provided for Monza; the result of \SI{150.19}{\second} is physically consistent with the track length and vehicle speed limits, with the car braking to \SI{10.87}{\meter\per\second} at the chicanes.
+
+%% ============================================================
+\appendix
+\section{Vehicle Parameters}
+%% ============================================================
+
+\begin{table}[H]
+\caption{Formula~E vehicle parameters (Christ et al.\ 2021, Table A1)}
+\label{tab:vehicle}
+\begin{tabular}{llcc}
+\toprule
+Parameter & Symbol & Value & Unit \\
+\midrule
+Vehicle mass        & $m$           & 1200  & \si{\kilogram} \\
+CG to front axle    & $l_f$         & 1.5   & \si{\meter} \\
+CG to rear axle     & $l_r$         & 1.4   & \si{\meter} \\
+Front track width   & $t_{w,f}$     & 1.6   & \si{\meter} \\
+Rear track width    & $t_{w,r}$     & 1.5   & \si{\meter} \\
+CG height           & $h_{\text{cog}}$ & 0.4 & \si{\meter} \\
+Yaw inertia         & $J_{zz}$      & 1260  & \si{\kilogram\meter\squared} \\
+Drag coefficient    & $c_d$         & 1.4   & --- \\
+Front downforce     & $c_{L,f}$     & 2.4   & --- \\
+Rear downforce      & $c_{L,r}$     & 3.0   & --- \\
+Max engine power    & $P_{\max}$    & 270   & \si{\kilo\watt} \\
+Max drive force     & $F_{\text{drive,max}}$ & 7100 & \si{\newton} \\
+Max brake force     & $F_{\text{brake,min}}$ & $-$20000 & \si{\newton} \\
+Max speed           & $v_{\max}$    & 42.5  & \si{\meter\per\second} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%% ============================================================
+\bibliographystyle{ACM-Reference-Format}
+\begin{thebibliography}{9}
+
+\bibitem{christ2021}
+F.~Christ, A.~Wischnewski, A.~Heilmeier, and B.~Lohmann,
+``Time-optimal trajectory planning for a race car considering variable tyre-road friction coefficients,''
+\emph{Vehicle System Dynamics}, vol.~59, no.~4, pp.~588--612, 2021.
+
+\bibitem{wachter2006}
+A.~W{\"a}chter and L.~T.~Biegler,
+``On the implementation of an interior-point filter line-search algorithm for large-scale nonlinear programming,''
+\emph{Mathematical Programming}, vol.~106, no.~1, pp.~25--57, 2006.
+
+\bibitem{pacejka2012}
+H.~B.~Pacejka,
+\emph{Tire and Vehicle Dynamics}, 3rd~ed.
+Butterworth-Heinemann, 2012.
+
+\bibitem{casanova2000}
+D.~Casanova,
+``On minimum time vehicle manoeuvring: The theoretical optimal lap,''
+Ph.D.\ dissertation, Cranfield University, 2000.
+
+\bibitem{amigo}
+G.~J.~Kennedy,
+``Amigo: A framework for large-scale nonlinear optimization with automatic differentiation,''
+Georgia Institute of Technology, 2024.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,62 @@
+\documentclass{article}
+\usepackage{tikz}
+\usepackage{amsmath}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric}
+
+\begin{document}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node style/.style={draw, rounded corners, minimum width=3cm, minimum height=1cm, align=center},
+    decision/.style={draw, diamond, aspect=2, align=center, inner sep=1pt},
+    arrow/.style={-{Stealth[length=2mm]}, thick},
+]
+
+% Layer 1: Input & Embedding
+\node[node style] (input) {User Query \\ (text + predicates)};
+\node[node style, below=0.8cm of input] (embed) {SBERT Embedder};
+\node[node style, below=0.8cm of embed] (vec) {Query Vector $Q$};
+
+% Layer 2: Estimation
+\node[node style, below=1cm of vec] (histo) {Histo2D \\ Estimate $N_{\text{survivors}}$};
+\node[node style, below=0.8cm of histo] (feat) {Features: $(k, N)$};
+
+% Layer 3: Router
+\node[decision, below=1cm of feat] (router) {LR \\ PRE/POS};
+
+% Layer 4: PRE/POS boxes (simple)
+\node[node style, below left=1.2cm and 2cm of router] (pre) {PRE-Search\\ DB→ANN→Intersect};
+\node[node style, below right=1.2cm and 2cm of router] (pos) {POS-Search\\ ANN→DB→Intersect};
+
+% Output
+\node[node style, below=2cm of router] (out) {Final Results ($k$ items)};
+
+% Storage nodes (optional, simplified)
+\node[node style, right=3.2cm of pos] (faiss) {FAISS Index};
+\node[node style, left=3.2cm of pre] (db) {SQLite DB};
+
+% Arrows
+\draw[arrow] (input) -- (embed);
+\draw[arrow] (embed) -- (vec);
+
+\draw[arrow] (vec) -- (histo);
+\draw[arrow] (histo) -- (feat);
+\draw[arrow] (feat) -- (router);
+
+\draw[arrow] (router) -- (pre) node[midway, above] {PRE};
+\draw[arrow] (router) -- (pos) node[midway, above] {POS};
+
+\draw[arrow] (pre) -- (out);
+\draw[arrow] (pos) -- (out);
+
+% Optional storage arrows
+\draw[dashed, arrow] (pre.east) -- (faiss.west);
+\draw[dashed, arrow] (pos.west) -- (db.east);
+
+\end{tikzpicture}
+
+\caption{Simplified Hybrid Search System Diagram. The LR classifier selects between PRE and POS search paths based on estimated selectivity.}
+\end{figure}
+
+\end{document}
