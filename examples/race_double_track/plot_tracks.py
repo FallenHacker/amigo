@@ -11,7 +11,7 @@ fig, axes = plt.subplots(1, 2, figsize=(16, 8))
 
 for ax, (name, track_fn, kwargs) in zip(axes, [
     ("Berlin 2018 Formula E", berlin_2018, {"num_nodes": 301, "s_smooth": 0.1}),
-    ("Monza (Autodromo Nazionale)", monza,  {"num_nodes": 301, "s_smooth": 0.5, "half_width": 6.0}),
+    ("Monza (Autodromo Nazionale)", monza,  {"num_nodes": 301, "s_smooth": 5.0, "half_width": 6.0}),
 ]):
     t = track_fn(**kwargs)
 

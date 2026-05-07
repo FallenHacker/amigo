@@ -337,17 +337,26 @@ def load_geojson(geojson_path, num_nodes=101, s_smooth=0.5, half_width=6.0):
     dy = np.diff(y_raw)
     s_raw = np.concatenate([[0.0], np.cumsum(np.sqrt(dx**2 + dy**2))])
 
-    # Fit smoothing spline — use non-periodic fit on the closed loop
-    # (first and last point are the same, so periodicity is implicit)
-    u_param = s_raw / s_raw[-1]
+    # Fit smoothing spline — periodic fit for a closed circuit
+    # Remove the duplicate closing point before fitting periodic spline
+    if np.hypot(x_raw[-1] - x_raw[0], y_raw[-1] - y_raw[0]) < 1.0:
+        x_fit = x_raw[:-1]
+        y_fit = y_raw[:-1]
+    else:
+        x_fit = x_raw
+        y_fit = y_raw
+    dx_fit = np.diff(np.append(x_fit, x_fit[0]))
+    dy_fit = np.diff(np.append(y_fit, y_fit[0]))
+    s_fit = np.concatenate([[0.0], np.cumsum(np.sqrt(dx_fit**2 + dy_fit**2))])
+    u_param = s_fit[:-1] / s_fit[-1]
     tck, _ = splprep(
-        [x_raw, y_raw],
+        [x_fit, y_fit],
         u=u_param,
         s=s_smooth,
-        k=3,
-        per=False,
+        k=5,
+        per=True,
     )
-    s_total = s_raw[-1]
+    s_total = s_fit[-1]
 
     # Evaluate on fine grid
     n_fine = max(10 * len(x_raw), 5000)
@@ -396,7 +405,7 @@ def load_geojson(geojson_path, num_nodes=101, s_smooth=0.5, half_width=6.0):
     )
 
 
-def monza(num_nodes=101, s_smooth=0.5, half_width=6.0):
+def monza(num_nodes=101, s_smooth=5.0, half_width=6.0):
     """Autodromo Nazionale Monza — F1 circuit (it-1922)."""
     return load_geojson(
         TRACKS_DIR / "it-1922.geojson",
